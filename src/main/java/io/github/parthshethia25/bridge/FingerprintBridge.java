@@ -42,6 +42,18 @@ import java.util.concurrent.atomic.AtomicLong;
 /** Burp 2026.7+ request hook: one curl_cffi send, then spoof the result into Burp. */
 public final class FingerprintBridge implements BurpExtension, HttpHandler {
     private static final int MAX_REQUEST = 16 * 1024 * 1024;
+    // Versioned preference namespace: a fresh schema prevents stale 0.1.x values
+    // from silently overriding the deployment seed. See README "Settings".
+    private static final String PREF_PREFIX = "fingerprint.bridge.v2.";
+    private static final String PREF_ENABLED = PREF_PREFIX + "enabled";
+    private static final String PREF_HOSTS = PREF_PREFIX + "hosts";
+    private static final String PREF_COOKIES = PREF_PREFIX + "cookies";
+    private static final String PREF_PROFILE = PREF_PREFIX + "profile";
+    private static final String LEGACY_PREF_PREFIX = "bridge.";
+    private static final String LEGACY_PREF_ENABLED = LEGACY_PREF_PREFIX + "enabled";
+    private static final String LEGACY_PREF_HOSTS = LEGACY_PREF_PREFIX + "hosts";
+    private static final String LEGACY_PREF_COOKIES = LEGACY_PREF_PREFIX + "cookies";
+    private static final String LEGACY_PREF_PROFILE = LEGACY_PREF_PREFIX + "profile";
     private final Semaphore capacity = new Semaphore(32);
     private final AtomicLong bridged = new AtomicLong();
     private final AtomicLong failures = new AtomicLong();
@@ -77,21 +89,31 @@ public final class FingerprintBridge implements BurpExtension, HttpHandler {
         this.api = api;
         api.extension().setName("Fingerprint Bridge");
         dataDir = Path.of(System.getProperty("user.home"), ".burp-fingerprint-bridge");
-        String hosts = api.persistence().preferences().getString("bridge.hosts");
-        String cookies = api.persistence().preferences().getString("bridge.cookies");
-        String profile = api.persistence().preferences().getString("bridge.profile");
-        Boolean enabled = api.persistence().preferences().getBoolean("bridge.enabled");
-        // Optional deployment seed; Burp preferences take precedence after the first Apply.
-        if (hosts == null && Files.exists(dataDir.resolve("settings.properties"))) {
-            try (InputStream in = Files.newInputStream(dataDir.resolve("settings.properties"))) {
-                Properties seed = new Properties();
-                seed.load(in);
-                hosts = seed.getProperty("hosts", "");
-                cookies = seed.getProperty("stripCookies", "");
-                profile = seed.getProperty("profile", "chrome");
-                enabled = Boolean.parseBoolean(seed.getProperty("enabled", "false"));
-            } catch (IOException ex) {
-                api.logging().logToError("Fingerprint Bridge settings seed could not be read.");
+        var preferences = api.persistence().preferences();
+        String hosts = preferences.getString(PREF_HOSTS);
+        String cookies = preferences.getString(PREF_COOKIES);
+        String profile = preferences.getString(PREF_PROFILE);
+        Boolean enabled = preferences.getBoolean(PREF_ENABLED);
+        if (hosts == null) {
+            Path seedPath = dataDir.resolve("settings.properties");
+            if (Files.exists(seedPath)) {
+                // Deployment seed wins once per schema version; Apply persists it.
+                try (InputStream in = Files.newInputStream(seedPath)) {
+                    Properties seed = new Properties();
+                    seed.load(in);
+                    hosts = seed.getProperty("hosts", "");
+                    cookies = seed.getProperty("stripCookies", "");
+                    profile = seed.getProperty("profile", "chrome");
+                    enabled = Boolean.parseBoolean(seed.getProperty("enabled", "false"));
+                } catch (IOException ex) {
+                    api.logging().logToError("Fingerprint Bridge settings seed could not be read.");
+                }
+            } else {
+                // One-time migration from the 0.1.x preference namespace.
+                hosts = preferences.getString(LEGACY_PREF_HOSTS);
+                cookies = preferences.getString(LEGACY_PREF_COOKIES);
+                profile = preferences.getString(LEGACY_PREF_PROFILE);
+                enabled = preferences.getBoolean(LEGACY_PREF_ENABLED);
             }
         }
         settings = new Settings(Boolean.TRUE.equals(enabled), hosts == null ? "" : hosts,
@@ -150,10 +172,11 @@ public final class FingerprintBridge implements BurpExtension, HttpHandler {
     private void applySettings() {
         settings = new Settings(enabledBox.isSelected(), hostsField.getText().trim(),
                 cookiesField.getText().trim(), (String) profileField.getSelectedItem());
-        api.persistence().preferences().setBoolean("bridge.enabled", settings.enabled());
-        api.persistence().preferences().setString("bridge.hosts", settings.hosts());
-        api.persistence().preferences().setString("bridge.cookies", settings.stripCookies());
-        api.persistence().preferences().setString("bridge.profile", settings.profile());
+        var preferences = api.persistence().preferences();
+        preferences.setBoolean(PREF_ENABLED, settings.enabled());
+        preferences.setString(PREF_HOSTS, settings.hosts());
+        preferences.setString(PREF_COOKIES, settings.stripCookies());
+        preferences.setString(PREF_PROFILE, settings.profile());
         setStatus("Settings saved. Worker " + (worker != null && worker.isAlive() ? "ready" : "not running"));
     }
 

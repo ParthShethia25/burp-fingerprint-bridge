@@ -38,8 +38,10 @@ not require a new proxy port or a browser proxy change.
 The bridge changes transport behavior only for matching hosts. Empty host
 lists and unchecked **Enable for host list** leave Burp traffic unchanged.
 
-The worker uses the selected profile's User-Agent, so a command-line client
-such as `curl` does not accidentally pair a curl User-Agent with Chrome TLS.
+The worker keeps the caller's `User-Agent` only when the request also carries
+`Sec-CH-UA` client hints, so a browser's UA and client hints stay a consistent
+pair. Requests without client hints, such as `curl`, use the selected profile's
+User-Agent instead of pairing a non-browser UA with browser TLS.
 Leave the optional cookie list blank at first. If you have evidence that
 specific browser challenge cookies are tied to a different fingerprint,
 enter only those cookie names, for example `cf_clearance,__cf_bm`. Those
@@ -50,9 +52,9 @@ intact. The cookie field applies to every host in the list.
 
 The request still starts in Burp, so you can edit it and inspect the response
 with familiar tools. The bridge changes the outgoing connection for selected
-hosts. It also pairs the browser TLS profile with that profile's User-Agent;
-this avoids an obvious mismatch when the request starts from a command-line
-client. It does not solve every block. See [Limits and
+hosts and keeps browser UA/client hints consistent with the browser TLS
+profile; command-line clients receive the profile's User-Agent instead. It
+does not solve every block. See [Limits and
 troubleshooting](#limits-and-troubleshooting).
 
 ## How it works
@@ -99,10 +101,35 @@ The Windows release bundle was imported into **Community 2026.8** and
 listeners. Each handled 24 concurrent local GETs and one binary POST with
 exactly one target request per input. A GET to a live HTTPS target through
 Community's `8080` listener returned HTTP 200. Worker unit tests cover 64 concurrent
-requests, redirects, cookie isolation, and duplicate `Set-Cookie` headers.
+requests, redirects, cookie isolation, duplicate `Set-Cookie` headers, and the
+User-Agent/client-hint policy.
 The Linux and macOS bundles are built and checked on their respective GitHub
 Actions runners; a live Burp session on those operating systems has not been
 tested yet.
+
+## Settings
+
+The extension reads its initial settings from
+`~/.burp-fingerprint-bridge/settings.properties`. You can deploy that file
+before first launch or edit the fields in the tab and click **Apply**.
+
+| Key | Meaning |
+| --- | --- |
+| `hosts` | Comma, space, or semicolon separated hostnames or `*.example.com`; subdomains match automatically. |
+| `stripCookies` | Optional cookie names removed from matching requests. |
+| `profile` | curl-cffi browser profile, for example `chrome`, `firefox`, or `safari`. |
+| `enabled` | Initial state of **Enable for host list**. |
+
+Precedence on load, highest first:
+
+1. Preferences saved with **Apply** in the `fingerprint.bridge.v2.*` namespace.
+2. The `settings.properties` seed, if the file exists.
+3. The legacy `bridge.*` preferences written by 0.1.x (migration only).
+
+0.2.0 moved saved preferences to a versioned namespace so a stale 0.1.x value
+cannot silently override the seed. If you relied on **Apply** without a seed
+file, your settings migrate automatically. If a seed exists, it wins once;
+**Apply** then persists it in the new namespace.
 
 ## Build and test
 
@@ -114,7 +141,7 @@ python -m pip install -r python/requirements.txt
 python -m unittest discover -s python -p "test_*.py" -v
 ```
 
-The source build creates `build/libs/burp-fingerprint-bridge-0.1.1.jar`.
+The source build creates `build/libs/burp-fingerprint-bridge-0.2.0.jar`.
 It includes worker source and pinned requirements; this developer build
 needs Python 3.10+ and the **Set up and start worker** button. Release JARs
 contain a frozen worker executable instead. Optional
@@ -138,7 +165,15 @@ This test sends requests only to a local server. Remove `127.0.0.1` from
 | **Worker** is not ready | Reopen Burp or click **Set up and start worker**. For a release JAR, Python is unnecessary. On macOS/Linux, confirm you downloaded the JAR for your CPU and allowed the bundled local executable to run. |
 | **Bridged** stays at zero | Apply the settings, ensure the checkbox is on, and enter only the hostname (for example, `example.com`, without `https://` or a path). Confirm the request passes through Burp's HTTP stack. |
 | The target still blocks | Try a different browser profile. Compare cookies and request headers with the browser. A TLS profile cannot execute JavaScript, change your IP or account reputation, or bypass every application rule. |
+| `Access Denied` with `Reference #18...` or `errors.edgesuite.net` | An edge bot rule (for example Akamai Bot Manager) denied the request; this is not a certificate error. Confirm **Bridged** increases, keep browser UA/client hints intact, and retry with a fresh browser session. |
 | A request fails under heavy load | The bridge accepts up to 32 in-flight requests, 16 MiB per request, and 32 MiB per response. Reduce concurrency or split large uploads. Failed requests are not silently retried. |
+
+Akamai-style denials usually include `Akamai-GRN`, `Server-Timing: ak_p`,
+`errors.edgesuite.net`, and `bm_s`/`bm_so`/`bm_sc` cookies. Bot tokens are
+short-lived, so replaying an expired token fails over any transport. Load the
+host in a clean browser first, then retry within the token lifetime. Burp can
+emit different HTTP versions upstream; if one is denied, send the request over
+HTTP/2 (Repeater) or through the bridge.
 
 A browser challenge cookie may be tied to another client fingerprint. Strip
 only the named cookies for hosts where you observed that mismatch. The

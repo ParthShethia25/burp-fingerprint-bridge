@@ -50,6 +50,15 @@ class WorkerTests(unittest.TestCase):
                          [("Cookie", "sid=ok; locale=en"), ("Accept", "text/html")])
         self.assertEqual(worker.filtered_headers(pairs, []), pairs[:2])
 
+    def test_user_agent_kept_with_client_hints(self):
+        pairs = [("Cookie", "sid=ok"), ("User-Agent", "Mozilla/5.0 (Windows NT 10.0) Chrome/158"),
+                 ("Sec-CH-UA", '"Chromium";v="158", "Brave";v="158"')]
+        self.assertEqual(worker.filtered_headers(pairs, []), pairs)
+
+    def test_user_agent_dropped_without_client_hints(self):
+        pairs = [("User-Agent", "curl/8.23.0"), ("Accept", "*/*")]
+        self.assertEqual(worker.filtered_headers(pairs, []), [("Accept", "*/*")])
+
     def test_one_send_redirect_and_cookie_isolation(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), Echo)
         thread = threading.Thread(target=server.serve_forever, daemon=True)

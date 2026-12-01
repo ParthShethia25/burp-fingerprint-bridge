@@ -18,12 +18,12 @@ import uvicorn
 if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
-VERSION = "0.1.1"
+VERSION = "0.2.0"
 MAX_BODY = 16 * 1024 * 1024
 MAX_RESPONSE = 32 * 1024 * 1024
 HOP_HEADERS = {"host", "connection", "proxy-connection", "transfer-encoding",
-               "content-length", "accept-encoding", "keep-alive", "te", "trailer", "upgrade",
-               "user-agent"}
+               "content-length", "accept-encoding", "keep-alive", "te", "trailer", "upgrade"}
+CLIENT_HINT_PREFIX = "sec-ch-ua"
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 session = None
 slots = asyncio.Semaphore(32)
@@ -40,12 +40,22 @@ class BridgeRequest(BaseModel):
 
 
 def filtered_headers(pairs: list[tuple[str, str]], strip: list[str]) -> list[tuple[str, str]]:
-    """Only strip explicitly configured cookies; leave application cookies intact."""
+    """Drop transport headers and configured cookies; keep application cookies.
+
+    The caller's User-Agent is preserved only when the request also carries
+    Sec-CH-UA client hints, so a browser's UA and hints stay a consistent pair.
+    Requests without client hints (curl, scripts) use the profile's User-Agent
+    instead of pairing their own UA with the profile's TLS fingerprint.
+    """
     names = {name.strip().lower() for name in strip if name.strip()}
+    browser_client_hints = any(name.strip().lower().startswith(CLIENT_HINT_PREFIX)
+                               for name, _ in pairs)
     result = []
     for name, value in pairs:
         lower = name.lower()
         if lower in HOP_HEADERS or lower.startswith(":"):
+            continue
+        if lower == "user-agent" and not browser_client_hints:
             continue
         if lower == "cookie" and names:
             value = "; ".join(part.strip() for part in value.split(";")
