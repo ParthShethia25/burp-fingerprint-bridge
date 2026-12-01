@@ -157,6 +157,134 @@ To repeat the local Burp integration test, temporarily add `127.0.0.1` to
 This test sends requests only to a local server. Remove `127.0.0.1` from
 **Hosts** afterward if you do not need it.
 
+## Playbook: a block on a new engagement
+
+This section is written so an operator or an automated agent can run it end to
+end and knows exactly what to configure. Treat a block as a fingerprint
+question, not a certificate question: a `403` with an edge reference ID is
+generated after TLS completed, so importing a CA or disabling certificate
+checks does not change it.
+
+### 0. What to have ready
+
+- Burp Suite 2026.3.3+ (Community or Professional) with this extension loaded.
+- Authorization for the target and a browser you can use without the proxy.
+- The failing request copied from Burp: method, URL, headers, and cookies.
+
+### 1. Classify the blocker
+
+| Signals in the response | Likely system |
+| --- | --- |
+| `Reference #18...`, `errors.edgesuite.net`, `Akamai-GRN`, `Server-Timing: ak_p`, `bm_s`/`bm_so`/`bm_sc` | Akamai Bot Manager |
+| `cf-ray`, `cf_clearance`, `__cf_bm` | Cloudflare bot management |
+| `datadome`, `x-dd-b` | DataDome |
+| `_px`, `pxcts` | HUMAN/PerimeterX |
+| `incap_ses`, `visid_incap` | Imperva |
+| Browser `ERR_CERT_*` | Real TLS trust problem; unrelated to this bridge |
+| Origin `500` HTML/JSON | Application or session error, not the edge |
+
+### 2. Reproduce and isolate one variable
+
+Send the same URL with the same cookies and compare:
+
+```text
+real browser, no proxy          -> works?
+browser through Burp Proxy      -> blocked?
+Burp Repeater, HTTP/1.1         -> blocked?
+Burp Repeater, HTTP/2           -> blocked?   (Burp can differ per version)
+plain curl / script             -> blocked?
+fresh browser-minted cookie     -> still blocked?
+```
+
+| Pattern | Next check |
+| --- | --- |
+| Works in the browser, blocked in Burp on one HTTP version only | Transport fingerprint; use HTTP/2 or the bridge |
+| Works with a browser cookie, fails with an old one | Challenge token lifetime (Akamai `bm_s` is about 11 minutes) |
+| Fails with every client, including a clean browser | IP reputation, rate limit, or account/session |
+| Bridge enabled but **Bridged** stays at zero | Host list, **Enable for host list**, or **Apply** was not clicked |
+| The block page returns before any JavaScript runs | Header/TLS consistency; keep UA and `Sec-CH-UA` a matching pair |
+
+### 3. Set up the bridge for the engagement
+
+1. Install the JAR for this platform as a **Java** extension. Open the
+   **Fingerprint Bridge** tab; the status must read **Worker ready on
+   loopback**.
+2. In **Hosts**, enter bare hostnames separated by commas: the site itself,
+   its API host, and its asset host if they are different domains. Subdomains
+   match automatically, so `example.com` also covers `www.example.com`.
+3. In **Browser TLS profile**, select the family of the browser you captured
+   the request from (`chrome`, `firefox`, `safari`, or a mobile variant).
+4. Leave **Strip these bot cookies** empty. Add names only after the evidence
+   in step 2 shows a challenge cookie bound to a different fingerprint.
+5. Check **Enable for host list** and click **Apply**. Confirm **Bridged**
+   increases when you send a request to a listed host.
+6. Send the request through Proxy or Repeater. If one upstream HTTP version is
+   denied, send it over HTTP/2 or let the bridge relay it.
+7. If the engagement ships a seed instead of UI configuration, deploy
+   `~/.burp-fingerprint-bridge/settings.properties` before launch:
+
+```properties
+hosts=example.com,api.example.com
+stripCookies=
+profile=chrome
+enabled=true
+```
+
+The seed keys and the preference precedence are documented in
+[Settings](#settings).
+
+### 4. Fix matrix
+
+| Observation | Action |
+| --- | --- |
+| Denied over HTTP/1.1 only, fine over HTTP/2 | Add the host to the bridge, or use Repeater's HTTP/2 mode |
+| Denied with an old cookie, fine after a browser load | Re-mint cookies in a clean browser and replay within the token lifetime |
+| Denied with a browser UA in Burp but fine in the browser | Keep `User-Agent` and `Sec-CH-UA` together; do not rewrite or strip either |
+| Denied with a curl UA | Let the profile supply the UA; do not send a curl UA with browser TLS |
+| Denied for every client and IP | Rotate egress, lower concurrency, honor `Retry-After`; this is not a TLS problem |
+| Block page after a JS challenge | Execute the challenge in a real browser, then replay its cookies |
+| `500` after a working `403` | Application/session issue; re-capture cookies, do not change the profile |
+| **Bridged** stays at zero | Host mismatch or extension disabled; recheck **Hosts**, **Enable**, **Apply** |
+| **Worker** is not ready | Reopen Burp or click **Set up and start worker**; release JARs do not need Python |
+
+### 5. Stop conditions and escalation
+
+- Run at most three controlled attempts per variable. More requests do not
+  change a fingerprint decision and can worsen an IP or account score.
+- A JavaScript challenge, a login/MFA gate, or an account-level block cannot
+  be solved by TLS impersonation. Move to a browser-driven flow or ask the
+  engagement owner for a new egress or test account.
+- WebSockets, SSE, and tools that do not use Burp's request engine are not
+  bridged; test them separately.
+- Record the evidence before escalating; it is part of the finding, not
+  troubleshooting noise.
+
+### 6. Evidence template
+
+```text
+Target / engagement:
+Request: method, URL
+Status and edge reference:
+Edge headers: Akamai-GRN / cf-ray / Server-Timing
+Cookies: names only
+Bridge config: profile, hosts, stripCookies
+A/B result:
+  browser direct:
+  browser via Burp:
+  Repeater HTTP/1.1:
+  Repeater HTTP/2:
+  bridge:
+Conclusion and next action:
+```
+
+### 7. Do not
+
+- Do not treat a `403` as a certificate problem; check the edge headers first.
+- Do not strip challenge cookies without evidence; they are usually valid.
+- Do not hand-edit the UA while leaving client hints unchanged.
+- Do not brute-force a blocked IP with more fingerprint variants.
+- Do not test outside the authorized scope.
+
 ## Limits and troubleshooting
 
 | Symptom | What to check |
